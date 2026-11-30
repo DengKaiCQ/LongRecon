@@ -1,4 +1,4 @@
-<h1 align="center">Are We Ready for Continuous Long-Sequence 3D Reconstruction? The LongRecon Benchmark Suite</h1>
+<h1 align="center">Are We Ready for Long-Sequence 3D Reconstruction? The LongRecon Benchmark Suite</h1>
 
 <h4 align="center"><a href="https://huggingface.co/datasets/DengKaiCQ/LongRecon" target="_blank">Huggingface</a></h4>
 
