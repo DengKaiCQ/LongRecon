@@ -1,4 +1,4 @@
-<h1 align="center">LongRecon Benchmark: A Large-Scale Benchmark for Continuous Long-Sequence 3D Reconstruction</h1>
+<h1 align="center">LongRecon Benchmark: Are We Ready for Long-Sequence 3D Reconstruction? A Large-Scale Benchmark for Continuous Long-Sequence 3D Reconstruction</h1>
 
 <h4 align="center"><a href="https://huggingface.co/datasets/DengKaiCQ/LongRecon" target="_blank">Huggingface</a></h4>
 
