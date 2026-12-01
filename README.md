@@ -6,7 +6,6 @@ A large-scale benchmark for continuous, long-sequence 3D reconstruction. Each se
 
 <div align="center">
 <img src="./assets/longrecon-overview.jpg" width="100%" height="auto">
-<img src="./assets/pointcloud-detail.png" width="100%" height="auto">
 </div>
 
 ## Introduction
@@ -23,6 +22,7 @@ Nearly fifteen years ago, the KITTI benchmark asked the computer vision communit
 
 <div align="center">
 <img src="./assets/traj_view_direction.png" width="100%" height="auto">
+<img src="./assets/pointcloud-detail.png" width="100%" height="auto">
 </div>
 
 ## 📊 1. Benchmark specifications
