@@ -32,8 +32,8 @@ Nearly fifteen years ago, the KITTI benchmark asked the computer vision communit
 | RGB and depth resolution | 720p (1280 × 720 pixels) |
 | Frame rate | 30 FPS |
 | Typical sequence duration | 17–32 minutes |
-| Average frames count | 42,045 frames / seq |
-| Average camera path length | 8.119 km / seq |
+| Average frames count | 42,041 frames / seq |
+| Average camera path length | 8.090 km / seq |
 
 The benchmark targets the time duration of a single-battery flight for a compact DJI drone.
 
