@@ -21,7 +21,7 @@ def as_point_cloud(points, label):
     return points
 
 
-class NearNeighborGeometry:
+class NearestNeighborGeometry:
     """Evaluate point clouds after prediction-to-GT Sim(3) alignment.
 
     Pass nonempty finite XYZ arrays in each reconstruction's own world frame.

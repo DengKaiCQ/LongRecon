@@ -86,8 +86,8 @@ class PoseEval:
         self._input_alignment = as_sim3(Sim3_align) if Sim3_align is not None else None
         self.sim3_align = None
 
-    def evaluate(self):
-        """Return evo statistics for ATE, ARE, and one-frame RPE including rotation."""
+    def evaluate(self, png_3d_path=None, png_2d_path=None):
+        """Return pose metrics and save each trajectory view whose path is supplied."""
         from evo.core.metrics import APE, RPE, PoseRelation
 
         reference, prediction, alignment = aligned_paths(self.gt_pose, self.pred_pose, self._input_alignment)
@@ -107,5 +107,48 @@ class PoseEval:
             for metric, values in stats.items():
                 lines.extend(f"{metric.upper()} {key}\t{value:.17g}\n" for key, value in values.items())
             self.txt_out_path.write_text("".join(lines), encoding="utf-8")
+        if png_3d_path is not None or png_2d_path is not None:
+            _save_trajectory_views(reference, prediction, png_3d_path, png_2d_path)
         self.sim3_align = alignment
         return stats
+
+
+def _save_trajectory_views(reference, prediction, png_3d_path, png_2d_path):
+    from evo.tools import plot
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    from matplotlib.transforms import Bbox
+
+    views = (
+        (png_3d_path, plot.PlotMode.xyz, "3D trajectory"),
+        (png_2d_path, plot.PlotMode.xy, "XY trajectory"),
+    )
+    for png_path, mode, title in views:
+        if png_path is None:
+            continue
+        figure = Figure(figsize=(7, 6))
+        FigureCanvasAgg(figure)
+        axis = plot.prepare_axis(figure, mode)
+        if mode == plot.PlotMode.xyz:
+            figure.subplots_adjust(right=0.88)  # Leave room for the projected z-axis label.
+        plot.traj(axis, mode, reference, style="--", color="0.3", label="Ground truth", alpha=0.7)
+        plot.traj(axis, mode, prediction, color="#692059", label="Aligned prediction", alpha=0.7)
+        axis.set_title(title)
+        if mode == plot.PlotMode.xyz:
+            # The 3D projection places labels outside the axes' background.
+            figure.canvas.draw()
+            renderer = figure.canvas.get_renderer()
+            bounds = Bbox.union([
+                axis.get_tightbbox(renderer),
+                axis.zaxis.label.get_window_extent(renderer),
+            ]).padded(14)
+            panel = bounds.transformed(figure.transFigure.inverted())
+            figure.add_artist(Rectangle(
+                (panel.x0, panel.y0), panel.width, panel.height,
+                transform=figure.transFigure, facecolor=axis.get_facecolor(),
+                edgecolor="none", zorder=-1,
+            ))
+        path = Path(png_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(path, format="png", dpi=180)

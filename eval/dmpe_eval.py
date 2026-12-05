@@ -1,374 +1,97 @@
-"""LongRecon Dense Matched-Point Error on frame-matched depth maps."""
+"""LongRecon Dense Matched-Point Error on frame-matched image observations."""
 
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import closing
 from datetime import timedelta
-from functools import lru_cache
-from itertools import islice
 import math
 from operator import index
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
-from threading import Lock
 from time import monotonic
 
 import numpy as np
 
 if __package__:
+    from .dmpe_utils.geometry import (
+        DELTA_1_THRESHOLD, DELTA_1_TOLERANCE, FrameScore, backproject, prediction_to_gt_camera,
+    )
+    from .dmpe_utils.reporting import write_frame_report, write_reports
+    from .dmpe_utils.sampling import (
+        VGGT_PATCH, VGGT_WIDTH, SparsePointFrame, intrinsics_loader,
+        ordered_results, pixel_grid, sample_frame, vggt_resize_and_crop,
+    )
+    from .dmpe_utils.torch_backend import TorchBatchScorer, TorchFrame, torch_scores
     from .pose_eval import aligned_paths, as_pose_array, as_sim3
 else:
+    from dmpe_utils.geometry import (
+        DELTA_1_THRESHOLD, DELTA_1_TOLERANCE, FrameScore, backproject, prediction_to_gt_camera,
+    )
+    from dmpe_utils.reporting import write_frame_report, write_reports
+    from dmpe_utils.sampling import (
+        VGGT_PATCH, VGGT_WIDTH, SparsePointFrame, intrinsics_loader,
+        ordered_results, pixel_grid, sample_frame, vggt_resize_and_crop,
+    )
+    from dmpe_utils.torch_backend import TorchBatchScorer, TorchFrame, torch_scores
     from pose_eval import aligned_paths, as_pose_array, as_sim3
 
 
-PIXEL_GRID_LOCK = Lock()
-VGGT_WIDTH = 518
-VGGT_PATCH = 14
 DEFAULT_MAX_GT_DEPTH_M = 100.0
-DELTA_1_THRESHOLD = 1.25
-DELTA_1_TOLERANCE = DELTA_1_THRESHOLD - 1.0
-
-
-def inverse_intrinsics(k, label):
-    if k.shape[-2:] != (3, 3) or not np.isfinite(k).all() or not np.allclose(
-        k[..., 2, :], [0, 0, 1], atol=1e-6
-    ):
-        raise ValueError(f"Expected finite 3x3 pinhole intrinsics in {label}")
-    if np.any(k[..., 0, 0] <= 0) or np.any(k[..., 1, 1] <= 0):
-        raise ValueError(f"Expected positive focal lengths in {label}")
-    return np.linalg.inv(k)
-
-
-def vggt_resize_and_crop(gt_shape):
-    height, width = gt_shape
-    resized_height = max(VGGT_PATCH, round(height * (VGGT_WIDTH / width) / VGGT_PATCH) * VGGT_PATCH)
-    cropped_height = min(resized_height, VGGT_WIDTH)
-    crop_top = (resized_height - cropped_height) // 2
-    return resized_height, cropped_height, crop_top
-
-
-@dataclass(frozen=True)
-class PixelGrid:
-    size: tuple[int, int]
-    gt_x: np.ndarray
-    gt_y: np.ndarray
-    gt_col: np.ndarray
-    gt_row: np.ndarray
-    pred_x: np.ndarray
-    pred_y: np.ndarray
-    pred_col: np.ndarray
-    pred_row: np.ndarray
-    inside_prediction: np.ndarray
-
-
-@lru_cache(maxsize=2)
-def pixel_grid(gt_shape, pred_shape, stride, resize, offset, roi, eval_size):
-    gt_h, gt_w = gt_shape
-    pred_h, pred_w = pred_shape
-    left, top, width, height = roi or (0, 0, gt_w, gt_h)
-    if left + width > gt_w or top + height > gt_h:
-        raise ValueError(f"Evaluation ROI is outside the GT image of size {gt_w}x{gt_h}")
-    vggt_height, crop_height, crop_top = vggt_resize_and_crop(gt_shape)
-    if resize is None and crop_top and pred_shape == (crop_height, VGGT_WIDTH):
-        resize = (VGGT_WIDTH, vggt_height)
-        offset = (0, -crop_top)
-    resize_w, resize_h = resize or (pred_w, pred_h)
-    if eval_size is not None:
-        eval_w, eval_h = eval_size
-        xs = left + (np.arange(eval_w) + 0.5) * width / eval_w - 0.5
-        ys = top + (np.arange(eval_h) + 0.5) * height / eval_h - 0.5
-    elif stride is not None:
-        xs = np.arange(left, left + width, stride)
-        ys = np.arange(top, top + height, stride)
-    else:
-        # Inverse-map the prediction pixel centers to the GT image. Keep their
-        # continuous coordinates for ray construction, even when sampling depth.
-        xs = (np.arange(pred_w) + 0.5 - offset[0]) * gt_w / resize_w - 0.5
-        ys = (np.arange(pred_h) + 0.5 - offset[1]) * gt_h / resize_h - 0.5
-        xs = xs[(xs >= left - 0.5) & (xs < left + width - 0.5)]
-        ys = ys[(ys >= top - 0.5) & (ys < top + height - 0.5)]
-        if not xs.size or not ys.size:
-            raise ValueError("The ROI contains no pixels on the prediction grid")
-    gt_x, gt_y = np.meshgrid(xs, ys)
-    gt_x, gt_y = gt_x.ravel(), gt_y.ravel()
-    gt_col = np.floor(gt_x + 0.5).astype(np.intp)
-    gt_row = np.floor(gt_y + 0.5).astype(np.intp)
-
-    pred_x = (gt_x + 0.5) * resize_w / gt_w - 0.5 + offset[0]
-    pred_y = (gt_y + 0.5) * resize_h / gt_h - 0.5 + offset[1]
-    pred_col = np.floor(pred_x + 0.5).astype(np.intp)
-    pred_row = np.floor(pred_y + 0.5).astype(np.intp)
-    inside = (pred_col >= 0) & (pred_col < pred_w) & (pred_row >= 0) & (pred_row < pred_h)
-    return PixelGrid((xs.size, ys.size), gt_x, gt_y, gt_col, gt_row, pred_x, pred_y, pred_col, pred_row, inside)
-
-
-def backproject(x, y, z, inverse_k, pose=None):
-    homogeneous = np.column_stack((x, y, np.ones_like(x)))
-    camera = (homogeneous @ inverse_k.T) * z[:, None]
-    if pose is None:
-        return camera
-    return camera @ pose[:3, :3].T + pose[:3, 3]
-
-
-@dataclass
-class Samples:
-    grid_key: tuple
-    grid: PixelGrid
-    indices: np.ndarray
-    gt_depth: np.ndarray
-    prediction: np.ndarray
-    reference_count: int
-
-
-def sample_frame(args, gt_depth, prediction):
-    if args.prediction == "depth":
-        if prediction.ndim == 3 and prediction.shape[-1] == 1:
-            prediction = prediction[..., 0]
-        if prediction.ndim != 2:
-            raise ValueError(f"Expected H x W predicted depth, found {prediction.shape}")
-    elif prediction.ndim != 3 or prediction.shape[-1] != 3:
-        raise ValueError(f"Expected H x W x 3 world pointmap, found {prediction.shape}")
-    if min(prediction.shape[:2]) < 1 or not np.issubdtype(prediction.dtype, np.number) or np.iscomplexobj(prediction):
-        raise ValueError("Prediction must be nonempty and real-valued")
-    grid_key = (gt_depth.shape, prediction.shape[:2])
-    # The first frames can arrive together. Build each cached grid once.
-    with PIXEL_GRID_LOCK:
-        grid = pixel_grid(
-            *grid_key, args.pixel_stride,
-            tuple(args.resize) if args.resize else None, tuple(args.offset),
-            tuple(args.roi) if args.roi else None,
-            tuple(args.eval_size) if args.eval_size else None,
-        )
-    gt_z = gt_depth[grid.gt_row, grid.gt_col]
-    valid_reference = np.isfinite(gt_z) & (gt_z > 0)
-    if args.max_gt_depth is not None:
-        valid_reference &= gt_z <= args.max_gt_depth
-    reference_count = int(np.count_nonzero(valid_reference))
-    selected = np.flatnonzero(valid_reference & grid.inside_prediction)
-    values = prediction[grid.pred_row[selected], grid.pred_col[selected]]
-    if args.prediction == "depth":
-        valid_prediction = np.isfinite(values) & (values > 0)
-    else:
-        valid_prediction = np.isfinite(values).all(axis=1)
-    selected = selected[valid_prediction]
-    if len(selected) != reference_count and not args.allow_missing:
-        raise ValueError(
-            f"{reference_count-len(selected)} valid GT pixels have no valid prediction. "
-            "Check the resize/offset, specify a common --roi, or use --allow-missing to report partial coverage."
-        )
-    return Samples(grid_key, grid, selected, gt_z[selected], values[valid_prediction], reference_count)
-
-
-def prediction_to_gt_camera(gt_pose, pred_pose, alignment):
-    scale, rotation, translation = alignment
-    gt_rotation_inv = gt_pose[:3, :3].T
-    to_gt_camera = scale * (gt_rotation_inv @ rotation)
-    # Form the relative transform in float64 before projecting any pixels.
-    pred_center = pred_pose[:3, 3]
-    offset = gt_rotation_inv @ (scale * (rotation @ pred_center) + translation - gt_pose[:3, 3])
-    return to_gt_camera, offset
-
-
-@dataclass(frozen=True)
-class FrameScore:
-    squared_error: float
-    evaluated_pixels: int
-    reference_pixels: int
-    eval_size: tuple[int, int]
-    delta_1_passed_pixels: int
-
-
-def score_frame(args, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, alignment):
-    samples = sample_frame(args, gt_depth, prediction)
-    grid = samples.grid
-    selected = samples.indices
-    if not len(selected):
-        return FrameScore(0.0, 0, samples.reference_count, grid.size, 0)
-    reference = backproject(grid.gt_x[selected], grid.gt_y[selected], samples.gt_depth, gt_inverse_k)
-    to_gt_camera, offset = prediction_to_gt_camera(gt_pose, pred_pose, alignment)
-    if args.prediction == "depth":
-        # Nearest sampling avoids mixing depths across discontinuities. Backproject
-        # on the prediction-camera ray through the evaluation pixel center.
-        predicted = backproject(grid.pred_x[selected], grid.pred_y[selected], samples.prediction, pred_inverse_k)
-        predicted = predicted @ (to_gt_camera @ pred_pose[:3, :3]).T + offset
-    else:
-        predicted = (samples.prediction - pred_pose[:3, 3]) @ to_gt_camera.T + offset
-
-    reference_sq = np.einsum("ij,ij->i", reference, reference)
-    predicted_sq = np.einsum("ij,ij->i", predicted, predicted)
-    limit_sq = np.minimum(reference_sq, predicted_sq) * DELTA_1_TOLERANCE**2
-    error = predicted - reference
-    error_sq = np.einsum("ij,ij->i", error, error)
-    return FrameScore(float(error_sq.sum()), len(selected), samples.reference_count, grid.size,
-                      int(np.count_nonzero(error_sq < limit_sq)))
-
-
-@dataclass
-class TorchFrame:
-    samples: Samples
-    gt_inverse_k: np.ndarray
-    gt_pose: np.ndarray
-    pred_inverse_k: np.ndarray | None
-    pred_pose: np.ndarray
-
-
-class TorchBatchScorer:
-    def __init__(self, device, alignment, prediction_type):
-        try:
-            import torch
-        except ImportError as error:
-            raise ImportError("The requested device requires PyTorch") from error
-        self.torch = torch
-        self.device = torch.device(device)
-        if self.device.type == "cuda" and (
-            not torch.cuda.is_available()
-            or (self.device.index is not None and self.device.index >= torch.cuda.device_count())
-        ):
-            raise ValueError(f"PyTorch cannot access {device}")
-        if self.device.type == "mps" and not torch.backends.mps.is_available():
-            raise ValueError("PyTorch cannot access MPS in this session")
-        self.alignment = alignment
-        self.is_depth = prediction_type == "depth"
-        self.grid_key = None
-
-    def tensor(self, array):
-        return self.torch.from_numpy(array).to(self.device)
-
-    def score(self, frames):
-        # Frames share the same evaluation grid. Transfer its rays once per shape.
-        first = frames[0].samples
-        grid = first.grid
-        pixel_count = len(grid.gt_x)
-        if first.grid_key != self.grid_key:
-            ones = np.ones(pixel_count, dtype=np.float32)
-            self.gt_uv = self.tensor(np.column_stack((grid.gt_x, grid.gt_y, ones)).astype(np.float32))
-            if self.is_depth:
-                self.pred_uv = self.tensor(np.column_stack((grid.pred_x, grid.pred_y, ones)).astype(np.float32))
-            self.grid_key = first.grid_key
-
-        batch_size = len(frames)
-        gt_depth = np.zeros((batch_size, pixel_count), dtype=np.float32)
-        pred_shape = gt_depth.shape if self.is_depth else (*gt_depth.shape, 3)
-        predicted = np.zeros(pred_shape, dtype=np.float32)
-        valid = np.zeros(gt_depth.shape, dtype=np.bool_)
-        gt_inverse = np.empty((batch_size, 3, 3), dtype=np.float32)
-        pred_linear = np.empty_like(gt_inverse)
-        offset = np.empty((batch_size, 3), dtype=np.float32)
-        for index, frame in enumerate(frames):
-            s = frame.samples
-            idx = s.indices
-            gt_depth[index, idx] = s.gt_depth
-            valid[index, idx] = True
-            gt_inverse[index] = frame.gt_inverse_k.T
-            to_gt_camera, offset[index] = prediction_to_gt_camera(frame.gt_pose, frame.pred_pose, self.alignment)
-            if self.is_depth:
-                pred_linear[index] = (to_gt_camera @ frame.pred_pose[:3, :3] @ frame.pred_inverse_k).T
-                predicted[index, idx] = s.prediction
-            else:
-                pred_linear[index] = to_gt_camera.T
-                predicted[index, idx] = s.prediction.astype(np.float64) - frame.pred_pose[:3, 3]
-
-        torch = self.torch
-        with torch.inference_mode():
-            reference = (self.gt_uv @ self.tensor(gt_inverse)).mul_(self.tensor(gt_depth).unsqueeze(-1))
-            pred = self.tensor(predicted)
-            linear = self.tensor(pred_linear)
-            if self.is_depth:
-                predicted = (self.pred_uv @ linear).mul_(pred.unsqueeze(-1))
-            else:
-                predicted = torch.bmm(pred, linear)
-            predicted.add_(self.tensor(offset).unsqueeze(1))
-            limit_sq = torch.minimum(
-                torch.linalg.vector_norm(reference, dim=-1),
-                torch.linalg.vector_norm(predicted, dim=-1),
-            ).mul_(DELTA_1_TOLERANCE).square_()
-            error_sq = predicted.sub_(reference).square_().sum(dim=-1)
-            valid = self.tensor(valid)
-            passed = ((error_sq < limit_sq) & valid).sum(dim=1, dtype=torch.int32)
-            sums = error_sq.masked_fill_(~valid, 0).sum(dim=1)
-            sums, passed = sums.cpu().tolist(), passed.cpu().tolist()
-        return [
-            FrameScore(squared_error, len(frame.samples.indices), frame.samples.reference_count,
-                       frame.samples.grid.size, passed_count)
-            for frame, squared_error, passed_count in zip(frames, sums, passed)
-        ]
-
-
-def ordered_results(load, frame_count, workers):
-    indices = iter(range(frame_count))
-    if workers == 1:
-        yield from map(load, indices)
-        return
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = deque(pool.submit(load, index) for index in islice(indices, workers))
-        while pending:
-            result = pending.popleft().result()
-            next_index = next(indices, None)
-            if next_index is not None:
-                pending.append(pool.submit(load, next_index))
-            yield result
-
-
-def torch_scores(frames, scorer, batch_size):
-    batch = []
-    for frame in frames:
-        if batch and (len(batch) == batch_size or frame.samples.grid_key != batch[0].samples.grid_key):
-            yield from scorer.score(batch)
-            batch.clear()
-        batch.append(frame)
-    if batch:
-        yield from scorer.score(batch)
-
-
-def intrinsics_loader(intrinsics, frame_count, label):
-    if callable(intrinsics):
-        return lambda index: inverse_intrinsics(np.asarray(intrinsics(index), dtype=np.float64), label)
-    if intrinsics is None:
-        raise ValueError(f"{label} is required for depth backprojection")
-    k = np.asarray(intrinsics, dtype=np.float64)
-    if k.shape == (frame_count, 9):
-        k = k.reshape(frame_count, 3, 3)
-    if k.shape == (3, 3):
-        k = np.broadcast_to(inverse_intrinsics(k, label), (frame_count, 3, 3))
-    elif k.shape == (frame_count, 3, 3):
-        k = inverse_intrinsics(k, label)
-    else:
-        raise ValueError(f"{label} must be one 3x3 matrix or one per frame")
-    return k.__getitem__
 
 
 class DMPE:
-    """Score paired camera-to-world poses and optical-axis depth maps.
+    """Evaluate 3D predictions at matched image pixels.
 
-    gt_pose and pred_pose are T_wc (C2W) matrices of shape (N, 4, 4) or
-    (N, 3, 4). Each pose maps x_cam to x_world = R_wc @ x_cam + t_wc, with
-    t_wc the camera center in world coordinates. Depth backprojection uses
-    OpenCV camera axes (+X right, +Y down, +Z forward). Invert T_cw (W2C)
-    before calling this class.
-    GT depth is in metres, and predicted depth uses the units of pred_pose.
-    Depth inputs can be indexed sequences or callables that load one frame by
-    index. K matrices are expressed on the respective input image grids.
-    By default, GT depth is sampled at the prediction's native pixel centers.
-    The standard VGGT prediction grid for LongRecon is 518 x 294 (W x H).
-    Set target_res=(width, height) to sample both inputs on a shared grid over
-    the GT image or roi. Sampling uses nearest neighbors for depth values and
-    continuous coordinates for camera rays. eval_size is an alias for target_res.
-    Both metrics use GT pixels with optical-axis depth in (0, 100] metres by
-    default. Delta-1 is the fraction of valid GT pixels whose 3D error is less
-    than 0.25 times the smaller point-to-GT-camera distance. With allow_missing,
-    missing predictions contribute zero passes and still count in the denominator.
-    Sim3_align maps prediction into GT as s R x + t, in evo (R, t, s) order
-    or as a homogeneous 4x4 matrix. With no supplied alignment, use evo.
-    txt_out_path names the optional summary TXT. Its sibling stores per-frame
-    statistics. With no output path, evaluate() returns the summary in memory.
+    Poses and alignment:
+        Use frame-matched camera-to-world poses, shaped (N, 4, 4) or
+        (N, 3, 4), with OpenCV camera axes (+X right, +Y down, +Z forward).
+        Sim3_align maps prediction into GT as s * R @ X + t. Supply evo's
+        (R, t, s) tuple or a 4x4 matrix, or let evo fit it from the poses.
+
+    Image observations:
+        Depth inputs can be sequences or loaders called with a frame index.
+        GT depth is in metres, and predicted depth uses pred_pose units.
+        Supply intrinsics on the respective input grids. GT is sampled on
+        the prediction grid by default. Set target_res=(width, height)
+        to evaluate both inputs on a shared grid over the GT image or roi.
+        Set prediction="pointmap" for world XYZ maps, or prediction="sparse"
+        for SparsePointFrame objects. For masked dense inputs, use
+        allow_missing=True. Sparse inputs allow missing pixels by default.
+
+    Metrics:
+        Both depths must be in (0, 100] m in the GT camera after alignment
+        by default. RMSE and Delta-1 use these matched pairs. A pair passes
+        Delta-1 if its 3D error is below 25% of the shorter distance to the
+        GT camera. Both metrics return None if no pair qualifies. Coverage
+        is the percentage of in-range GT pixels with a qualifying match.
+        Set txt_out_path to also write summary and per-frame TXT reports.
     """
 
-    def __init__(self, gt_depth, gt_pose, pred_depth, pred_pose, txt_out_path=None, Sim3_align=None, *,
-                 gt_intrinsics, pred_intrinsics=None, prediction="depth", frame_ids=None,
-                 max_gt_depth=DEFAULT_MAX_GT_DEPTH_M, target_res=None, eval_size=None, pixel_stride=None,
-                 resize=None, offset=(0, 0), roi=None,
-                 allow_missing=False, device="numpy", workers=1, batch_size=16, show_progress=False):
+    def __init__(
+        self,
+        gt_depth,                             # (N, H, W) depths in metres, or a per-frame loader.
+        gt_pose,                              # (N, 4, 4) or (N, 3, 4) camera-to-world poses.
+        pred_depth,                           # Depth (H, W), world XYZ (H, W, 3), or SparsePointFrame per frame.
+        pred_pose,                            # Camera-to-world poses matched to gt_pose, in prediction units.
+        txt_out_path=None,                    # Optional path for the summary TXT and its per-frame sibling.
+        Sim3_align=None,                      # Prediction-to-GT (R, t, s) or 4x4 matrix; None fits with evo.
+        *,
+        gt_intrinsics,                        # GT image K: shared (3, 3), per-frame (N, 3, 3), or loader(i).
+        pred_intrinsics=None,                 # K on the prediction grid; required for prediction="depth".
+        prediction="depth",                   # Input format: "depth", "pointmap", or "sparse".
+        frame_ids=None,                       # N unique frame labels; defaults to 0, ..., N-1.
+        max_gt_depth=DEFAULT_MAX_GT_DEPTH_M,  # Upper axial depth limit for both points, in metres; None disables it.
+        target_res=None,                      # Evaluation grid (width, height) over the GT image or ROI.
+        eval_size=None,                       # Alias for target_res; supply at most one.
+        pixel_stride=None,                    # Sampling step in GT pixels along each axis.
+        resize=None,                          # GT resize (width, height) before crop or padding.
+        offset=(0, 0),                        # (dx, dy) in resized pixels; negative for crop, positive for padding.
+        roi=None,                             # Evaluation region (left, top, width, height) in GT pixels.
+        allow_missing=False,                  # Allow absent or invalid dense inputs at valid GT pixels.
+        device="numpy",                       # "numpy", or a PyTorch device such as "cpu", "cuda:0", or "mps".
+        workers=1,                            # Number of threads loading and preparing frames.
+        batch_size=16,                        # Number of frames per PyTorch batch.
+        show_progress=True,                   # Print evaluation progress and ETA to stderr.
+    ):
+        # Validate the matched frames and prepare their input loaders.
         self.gt_pose = as_pose_array(gt_pose, "gt_pose")
         self.pred_pose = as_pose_array(pred_pose, "pred_pose")
         frame_count = len(self.gt_pose)
@@ -377,8 +100,8 @@ class DMPE:
         for source, label in ((gt_depth, "gt_depth"), (pred_depth, "pred_depth")):
             if not callable(source) and len(source) != frame_count:
                 raise ValueError(f"{label} must contain one map per pose")
-        if prediction not in ("depth", "pointmap"):
-            raise ValueError("prediction must be depth or pointmap")
+        if prediction not in ("depth", "pointmap", "sparse"):
+            raise ValueError("prediction must be depth, pointmap, or sparse")
         self._gt_depth = gt_depth if callable(gt_depth) else gt_depth.__getitem__
         self._pred_depth = pred_depth if callable(pred_depth) else pred_depth.__getitem__
         self._gt_inverse = intrinsics_loader(gt_intrinsics, frame_count, "gt_intrinsics")
@@ -388,10 +111,13 @@ class DMPE:
         self.frame_ids = tuple(range(frame_count) if frame_ids is None else frame_ids)
         if len(self.frame_ids) != frame_count or len(set(self.frame_ids)) != frame_count:
             raise ValueError("frame_ids must provide one unique ID per pose")
+
         if max_gt_depth is not None and (not math.isfinite(max_gt_depth) or max_gt_depth <= 0):
             raise ValueError("max_gt_depth must be positive and finite")
         if workers < 1 or batch_size < 1:
             raise ValueError("workers and batch_size must be positive")
+
+        # Resolve the evaluation grid independently of the input image sizes.
         if pixel_stride is not None and pixel_stride < 1:
             raise ValueError("pixel_stride must be positive")
         if target_res is not None and eval_size is not None:
@@ -412,6 +138,7 @@ class DMPE:
             raise ValueError("a nonzero crop/pad offset requires resize")
         if roi is not None and (len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) < 1):
             raise ValueError("roi must provide a nonnegative origin and positive dimensions")
+
         self.txt_out_path = Path(txt_out_path) if txt_out_path is not None else None
         self._input_alignment = as_sim3(Sim3_align) if Sim3_align is not None else None
         self.sim3_align = None
@@ -425,83 +152,77 @@ class DMPE:
         self.show_progress = show_progress
 
     def evaluate(self):
-        """Return pixel-weighted RMSE, Delta-1 and counts, with optional TXT reports."""
-        path = self.txt_out_path
-        if path is None:
+        """Return pixel-weighted RMSE, Delta-1, coverage and counts."""
+        if self.txt_out_path is None:
             return self._evaluate()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        per_frame_name = f"{path.stem.removesuffix('_summary')}_per_frame.txt"
-        with TemporaryDirectory(prefix=".dmpe-", dir=path.parent) as staging:
-            frames = Path(staging) / per_frame_name
-            summary = Path(staging) / path.name
-            with frames.open("w", encoding="utf-8") as frame_report:
-                frame_report.write(
-                    "# frame_id\tdmpe_rmse_m\tvalid_pixels\tdmpe_delta_1\tdelta_1_passed_pixels\treference_pixels\n"
-                )
-                result = self._evaluate(frame_report)
-            rmse = result['dmpe_rmse_m'] if result['dmpe_rmse_m'] is not None else math.nan
-            summary.write_text(
-                "# dmpe_rmse_m\tvalid_pixels\tdmpe_delta_1\tdelta_1_passed_pixels\treference_pixels\n"
-                f"{rmse:.17g}\t{result['evaluated_pixels']}\t{result['dmpe_delta_1']:.17g}\t"
-                f"{result['delta_1_passed_pixels']}\t{result['reference_pixels']}\n",
-                encoding="utf-8",
-            )
-            frames.replace(path.parent / frames.name)
-            summary.replace(path)
-        return result
+        return write_reports(self.txt_out_path, self._evaluate)
 
-    def _evaluate(self, frame_report=None):
-        sim3 = self._input_alignment
-        if sim3 is None:
-            _, _, sim3 = aligned_paths(self.gt_pose, self.pred_pose, None)
-        rotation, translation, scale = sim3
-        alignment = scale, rotation, translation
+    def _frame_scores(self, camera_alignment):
+        """Load matched frames in order and score them on the selected backend."""
         use_torch = self.device != "numpy"
-        scorer = TorchBatchScorer(self.device, alignment, self.prediction) if use_torch else None
+        if use_torch:
+            scorer = TorchBatchScorer(self.device, camera_alignment, self.prediction, self.max_gt_depth)
 
-        def load(index):
+        def prepare_frame(frame_index):
             try:
-                gt_depth = np.asarray(self._gt_depth(index))
+                gt_depth = np.asarray(self._gt_depth(frame_index))
                 if gt_depth.ndim == 3 and gt_depth.shape[-1] == 1:
                     gt_depth = gt_depth[..., 0]
                 if gt_depth.ndim != 2 or min(gt_depth.shape) < 1:
                     raise ValueError("gt_depth frames must be nonempty H x W depth maps")
-                pred_depth = np.asarray(self._pred_depth(index))
-                gt_inverse = self._gt_inverse(index)
-                pred_inverse = self._pred_inverse(index) if self._pred_inverse is not None else None
-                gt_pose, pred_pose = self.gt_pose[index], self.pred_pose[index]
+                prediction = self._pred_depth(frame_index)
+                if self.prediction != "sparse":
+                    prediction = np.asarray(prediction)
+                gt_inverse_k = self._gt_inverse(frame_index)
+                pred_inverse_k = self._pred_inverse(frame_index) if self._pred_inverse is not None else None
+                gt_pose = self.gt_pose[frame_index]
+                pred_pose = self.pred_pose[frame_index]
                 if use_torch:
-                    return TorchFrame(sample_frame(self, gt_depth, pred_depth), gt_inverse, gt_pose, pred_inverse, pred_pose)
-                return score_frame(self, gt_depth, pred_depth, gt_inverse, pred_inverse, gt_pose, pred_pose, alignment)
+                    samples = sample_frame(self, gt_depth, prediction, pred_pose)
+                    return TorchFrame(samples, gt_inverse_k, gt_pose, pred_inverse_k, pred_pose)
+                return score_frame(
+                    self, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, camera_alignment,
+                )
             except (OSError, ValueError) as error:
-                raise ValueError(f"GT frame {self.frame_ids[index]}: {error}") from error
+                raise ValueError(f"GT frame {self.frame_ids[frame_index]}: {error}") from error
 
-        squared_sum = 0.0
-        evaluated_pixels = reference_pixels = scored_frames = delta_1_passed_pixels = 0
+        with closing(ordered_results(prepare_frame, len(self.frame_ids), self.workers)) as frames:
+            if use_torch:
+                yield from torch_scores(frames, scorer, self.batch_size)
+            else:
+                yield from frames
+
+    def _evaluate(self, frame_report=None):
+        # Fit one alignment for the whole sequence, then reuse it for every frame.
+        sim3 = self._input_alignment
+        if sim3 is None:
+            _, _, sim3 = aligned_paths(self.gt_pose, self.pred_pose, None)
+        rotation, translation, scale = sim3
+        camera_alignment = (scale, rotation, translation)
+
+        # Sum pixel counts and errors before computing the sequence-level metrics.
+        sum_squared_error = 0.0
+        pred_pixels = 0
+        reference_pixels = 0
+        delta_1_passed_pixels = 0
+        scored_frames = 0
         eval_sizes = set()
         frame_count = len(self.frame_ids)
         if self.show_progress:
             print(f"DMPE 0/{frame_count:,} frames | ETA pending", file=sys.stderr, flush=True)
             started = last_update = monotonic()
-        frames = ordered_results(load, frame_count, self.workers)
-        try:
-            scores = torch_scores(frames, scorer, self.batch_size) if use_torch else frames
+        with closing(self._frame_scores(camera_alignment)) as scores:
             for completed, score in enumerate(scores, start=1):
                 if not math.isfinite(score.squared_error):
                     raise ValueError("Non-finite 3D error after alignment")
-                squared_sum += score.squared_error
-                evaluated_pixels += score.evaluated_pixels
+                sum_squared_error += score.squared_error
+                pred_pixels += score.pred_pixels
                 reference_pixels += score.reference_pixels
                 delta_1_passed_pixels += score.delta_1_passed_pixels
-                scored_frames += bool(score.evaluated_pixels)
+                scored_frames += bool(score.pred_pixels)
                 eval_sizes.add(score.eval_size)
                 if frame_report is not None:
-                    frame_rmse = math.sqrt(score.squared_error / score.evaluated_pixels) if score.evaluated_pixels else math.nan
-                    frame_delta = score.delta_1_passed_pixels / score.reference_pixels if score.reference_pixels else math.nan
-                    frame_report.write(
-                        f"{self.frame_ids[completed - 1]}\t{frame_rmse:.17g}\t{score.evaluated_pixels}\t"
-                        f"{frame_delta:.17g}\t{score.delta_1_passed_pixels}\t{score.reference_pixels}\n"
-                    )
+                    write_frame_report(frame_report, self.frame_ids[completed - 1], score)
                 if self.show_progress:
                     now = monotonic()
                     if completed == frame_count or now - last_update >= 2:
@@ -513,28 +234,75 @@ class DMPE:
                             file=sys.stderr, flush=True,
                         )
                         last_update = now
-        finally:
-            frames.close()
         if not reference_pixels:
             raise ValueError("No valid GT pixels to score")
 
         self.sim3_align = sim3
         return {
-            "dmpe_rmse_m": math.sqrt(squared_sum / evaluated_pixels) if evaluated_pixels else None,
-            "dmpe_delta_1": delta_1_passed_pixels / reference_pixels,
+            "dmpe_rmse_m": math.sqrt(sum_squared_error / pred_pixels) if pred_pixels else None,
+            "dmpe_delta_1": delta_1_passed_pixels / pred_pixels if pred_pixels else None,
             "delta_1_passed_pixels": delta_1_passed_pixels,
             "delta_1_threshold": DELTA_1_THRESHOLD,
             "max_gt_depth_m": self.max_gt_depth,
             "aligned_frames": frame_count,
             "scored_frames": scored_frames,
-            "evaluated_pixels": evaluated_pixels,
+            "pred_pixels": pred_pixels,
             "reference_pixels": reference_pixels,
-            "coverage": evaluated_pixels / reference_pixels,
+            "coverage": pred_pixels / reference_pixels,
+            "dmpe_coverage_pct": 100 * pred_pixels / reference_pixels,
             "pixel_stride": self.pixel_stride,
             "eval_size": next(iter(eval_sizes)) if len(eval_sizes) == 1 else None,
             "eval_sizes": sorted(eval_sizes),
             "device": self.device,
             "workers": self.workers,
-            "batch_size": self.batch_size if use_torch else 1,
+            "batch_size": self.batch_size if self.device != "numpy" else 1,
             "alignment": {"scale": scale, "rotation": rotation.tolist(), "translation_m": translation.tolist()},
         }
+
+
+def score_frame(args, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, alignment):
+    """Compare one frame's matched 3D points in the GT camera frame using NumPy."""
+    samples = sample_frame(args, gt_depth, prediction, pred_pose)
+    grid = samples.grid
+    selected = samples.indices
+    if not selected.size:
+        return FrameScore(0.0, 0, samples.reference_count, grid.size, 0)
+
+    # Back-project GT depth on the GT image rays.
+    reference_xyz = backproject(
+        grid.gt_x[selected], grid.gt_y[selected], samples.gt_depth, gt_inverse_k,
+    )
+    to_gt_camera, camera_offset = prediction_to_gt_camera(gt_pose, pred_pose, alignment)
+    if args.prediction == "depth":
+        # Depth maps first need back-projection into the prediction camera.
+        prediction_camera_xyz = backproject(
+            grid.pred_x[selected], grid.pred_y[selected], samples.prediction, pred_inverse_k,
+        )
+        camera_to_camera = to_gt_camera @ pred_pose[:3, :3]
+        predicted_xyz = prediction_camera_xyz @ camera_to_camera.T + camera_offset
+    else:
+        # Dense pointmaps and sparse observations already supply world XYZ.
+        relative_world_xyz = samples.prediction - pred_pose[:3, 3]
+        predicted_xyz = relative_world_xyz @ to_gt_camera.T + camera_offset
+
+    # Reference depths were filtered during sampling. Now filter aligned predictions.
+    predicted_depth = predicted_xyz[:, 2]
+    in_range = np.isfinite(predicted_xyz).all(axis=1) & (predicted_depth > 0)
+    if args.max_gt_depth is not None:
+        in_range &= predicted_depth <= args.max_gt_depth
+    reference_xyz = reference_xyz[in_range]
+    predicted_xyz = predicted_xyz[in_range]
+
+    # The GT camera is the origin. Compare squared distances to avoid square roots.
+    reference_range_sq = np.einsum("ij,ij->i", reference_xyz, reference_xyz)
+    predicted_range_sq = np.einsum("ij,ij->i", predicted_xyz, predicted_xyz)
+    delta_1_limit_sq = np.minimum(reference_range_sq, predicted_range_sq) * DELTA_1_TOLERANCE**2
+    error_xyz = predicted_xyz - reference_xyz
+    error_sq = np.einsum("ij,ij->i", error_xyz, error_xyz)
+    return FrameScore(
+        squared_error=float(error_sq.sum()),
+        pred_pixels=len(predicted_xyz),
+        reference_pixels=samples.reference_count,
+        eval_size=grid.size,
+        delta_1_passed_pixels=int(np.count_nonzero(error_sq < delta_1_limit_sq)),
+    )

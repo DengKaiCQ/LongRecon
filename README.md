@@ -175,7 +175,33 @@ The script exports colored wireframe frustums to `camera_viz_5_steps.ply` by def
 
 The [VGGT-Long trajectory evaluation script](eval/ate_single_vggt_long.py) takes estimated and ground-truth trajectories in KITTI format and reports ATE and RPE. Set `pose_est_path` and `pose_gt_path` in the script before running it. Evaluation also requires `evo==1.14.0`, `scipy`, and `matplotlib`.
 
-## 🎬 7. Example scenario
+## 🔬 7. Evaluation
+
+Before running the evalutaion, install the requirement of `evo`
+```bash
+pip install evo==1.14.0
+```
+
+[example_usage.py](eval/example_usage.py) demonstrates pose and geometry evaluation on a LongRecon sequence using simulated predictions with **Example scenario**.
+
+Set `SEQUENCE` to the absolute path of an extracted sequence containing `depth_exr/`, `pose/T_wc/`, and `pose/K/`. Set `FRAME_LIMIT = 8` for a quick run, or `None` to evaluate all frames. Run from the repository root
+
+```bash
+python eval/example_usage.py
+```
+
+| Evaluator | Inputs | Metrics |
+| --- | --- | --- |
+| `PoseEval` | Frame-matched camera-to-world poses (`T_wc`) | ATE, ARE, and translational and rotational RPE |
+| `DMPE` | Matched poses, camera intrinsics, and depth maps, dense pointmaps, or sparse 3D points with pixel coordinates | RMSE, δ₁, and coverage (%) |
+| `NearestNeighborGeometry` | Predicted and reference fused XYZ point clouds and matched poses | Mean and RMSE variants of Accuracy, Completeness, and Chamfer Distance |
+
+To evaluate your own predictions, follow the calls in `example_usage.py`. The example fits one prediction-to-GT Sim(3) with `PoseEval` and passes it to both geometry evaluators.
+
+The script writes metrics to `benchmark_results/eval_example_summary.json` and saves `trajectory_2d.png` and `trajectory_3d.png` in the repository root.
+
+
+## 🎬 8. Example scenario
 
 `/Example/Seq-00-Example/` contains **1,763 frames** at 30 FPS (about **58 seconds**) along a **396.101 m** camera path. Extract the archives using the same layout as the benchmark sequences. [Example on Hugging Face](https://huggingface.co/datasets/DengKaiCQ/LongRecon/tree/main/Example)
 
