@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 
 # Point this to the image_jpg or depth_exr directory that contains the ZIPs.
-ZIP_DIR = Path(r"D:\UE_Render\UE_Rendered\Seq-01-CityPark\depth_exr")
+ZIP_DIR = Path(r"/Users/kingdeng/Documents/Dataset/Example/Seq-00-Example/image_jpg")
 WORKERS = 8
 COPY_BUFFER_BYTES = 1024 * 1024
 FILE_PATTERNS = {
