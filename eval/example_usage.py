@@ -22,12 +22,20 @@ else:
     from runtime_res_test_dmpe import GT_DEPTH_SCALE, PredictionGrid, load_sequence
 
 
+
+    ### ====================================================
+    ### ========= See Line 200 for Example Usage ! =========
+    ### ====================================================
+
+
 ## Settings
 SEQUENCE = "/Users/kingdeng/Documents/Dataset/Example/Seq-00-Example"  # Set to your sequence's absolute path.
 FRAME_LIMIT = None  # All frames, or an evenly spaced subset of at least 3.
 RESOLUTION = (518, 294)  # Width, height
 SEED = 42
 WORKERS = 8
+DMPE_DEVICE = "auto"  # Prefer CUDA and fall back to CPU. Set "cpu", "cuda", "mps", or "numpy" explicitly to override.
+DMPE_BATCH_SIZE = 16  # Maximum frames per batch on a PyTorch backend.
 
 TRANSLATION_STD_M = 0.02  # Per relative step and axis, before scale reduction.
 ROTATION_STD_DEG = 0.1  # Per relative step and rotation-vector axis.
@@ -114,6 +122,12 @@ def export_rgb(sequence, frame_id, output_dir):
 
 
 def evaluate(depth_dir):
+    dmpe_device = DMPE_DEVICE
+    if dmpe_device == "auto":
+        import torch
+
+        dmpe_device = "cuda" if torch.cuda.is_available() else "cpu"
+
     width, height = RESOLUTION
     sequence = Path(SEQUENCE)
     paths, gt_pose, native_k = load_sequence(sequence, FRAME_LIMIT)
@@ -201,7 +215,8 @@ def evaluate(depth_dir):
 
     ##  === DMPE evaluation (RMSE, delta_1, and coverage) ===
     # Depth inputs can also be lists or (N, H, W) arrays on their own image grids.
-    # Here each loader returns one (H, W) optical-axis depth map for frame index i.
+    # Each loader returns one (H, W) optical-axis depth map for frame index i.
+    # DMPE loads frames on demand and assembles batches internally.
     print('Dense DMPE Evaluation..')
     dmpe = DMPE(
         gt_depth=lambda i: read_depth(paths[i]),  # (720, 1280), in metres.
@@ -213,7 +228,9 @@ def evaluate(depth_dir):
         Sim3_align=sim3,
         frame_ids=frame_ids,    # N unique IDs, e.g. [0, 5, 10] for three matched frames.
         resize=RESOLUTION,     # (width, height) of the resized GT grid, here (518, 294).
+        device=dmpe_device,
         workers=WORKERS,
+        batch_size=DMPE_BATCH_SIZE,
         show_progress=True,
     ).evaluate()
 
@@ -238,13 +255,16 @@ def evaluate(depth_dir):
         Sim3_align=sim3,
         frame_ids=frame_ids,
         resize=RESOLUTION,
+        device=dmpe_device,
         workers=WORKERS,
+        batch_size=DMPE_BATCH_SIZE,
         show_progress=True,
     ).evaluate()
 
     ## === Nearest-neighbor evaluation (Acc, Comp, and CD, both in RMSE and in MEAN) ===
     # Fused XYZ clouds are in their own world frames, before Sim(3) alignment.
     # GT and prediction can contain different numbers of points.
+    # Short sequence only ! Dont use it for large pointcloud files.
     gt_points = np.concatenate(gt_clouds)
     pred_points = np.concatenate(pred_clouds)
     print(f"Scoring fused clouds with {len(gt_points):,} points each", file=sys.stderr)
@@ -315,7 +335,7 @@ if __name__ == "__main__":
         SUMMARY_PATH.write_text(report + "\n", encoding="utf-8")
 
 '''
-## Example Output
+## Example Output (NumPy backend)
 
 Preparing 1763 frames at 518x294
 Prepared 300/1763 frames
