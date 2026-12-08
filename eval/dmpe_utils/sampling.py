@@ -131,7 +131,11 @@ class SparsePointFrame:
     image_size: tuple[int, int]
 
 
-def sparse_observations(frame, pred_pose):
+def axial_depth(points, pred_pose):
+    return (points - pred_pose[:3, 3]) @ pred_pose[:3, 2]
+
+
+def sparse_observations(frame, pred_pose, max_pred_depth):
     if not isinstance(frame, SparsePointFrame):
         raise ValueError("Expected SparsePointFrame with pixels_xy, points_world and image_size")
     try:
@@ -148,8 +152,10 @@ def sparse_observations(frame, pred_pose):
         raise ValueError("Sparse pixels and points must be real-valued")
     if not np.isfinite(pixels).all() or np.any((pixels < -0.5) | (pixels >= np.array([width, height]) - 0.5)):
         raise ValueError("Sparse pixels_xy must lie within the prediction image")
-    depth = (points - pred_pose[:3, 3]) @ pred_pose[:3, 2]
+    depth = axial_depth(points, pred_pose)
     valid = np.isfinite(points).all(axis=1) & np.isfinite(depth) & (depth > 0)
+    if max_pred_depth is not None:
+        valid &= depth <= max_pred_depth
     cols, rows = np.floor(pixels[valid] + 0.5).astype(np.intp).T
     flat = rows * width + cols
     # When observations round to the same pixel, keep the frontmost point.
@@ -158,9 +164,9 @@ def sparse_observations(frame, pred_pose):
     return (height, width), unique, points[valid][order[first]]
 
 
-def sample_frame(args, gt_depth, prediction, pred_pose):
+def sample_frame(args, gt_depth, prediction, pred_pose, max_pred_depth):
     if args.prediction == "sparse":
-        pred_shape, occupied, observed = sparse_observations(prediction, pred_pose)
+        pred_shape, occupied, observed = sparse_observations(prediction, pred_pose, max_pred_depth)
     elif args.prediction == "depth":
         if prediction.ndim == 3 and prediction.shape[-1] == 1:
             prediction = prediction[..., 0]
@@ -200,12 +206,23 @@ def sample_frame(args, gt_depth, prediction, pred_pose):
         valid_prediction = np.isfinite(values) & (values > 0)
     else:
         valid_prediction = np.isfinite(values).all(axis=1)
-    selected = selected[valid_prediction]
-    if len(selected) != reference_count and not args.allow_missing:
+    matched = int(np.count_nonzero(valid_prediction))
+    if matched != reference_count and not args.allow_missing:
         raise ValueError(
-            f"{reference_count-len(selected)} valid GT pixels have no valid prediction. "
+            f"{reference_count-matched} valid GT pixels have no valid prediction. "
             "Check the resize/offset, specify a common --roi, or use --allow-missing to report partial coverage."
         )
+    # Range filtering is expected even when every GT pixel has a prediction.
+    if args.prediction == "depth":
+        pred_z = values
+    else:
+        selected = selected[valid_prediction]
+        values = values[valid_prediction]
+        pred_z = axial_depth(values, pred_pose)
+        valid_prediction = np.isfinite(pred_z) & (pred_z > 0)
+    if max_pred_depth is not None:
+        valid_prediction &= pred_z <= max_pred_depth
+    selected = selected[valid_prediction]
     return Samples(grid_key, grid, selected, gt_z[selected], values[valid_prediction], reference_count)
 
 

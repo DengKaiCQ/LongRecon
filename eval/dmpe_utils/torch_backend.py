@@ -18,7 +18,7 @@ class TorchFrame:
 
 
 class TorchBatchScorer:
-    def __init__(self, device, alignment, prediction_type, max_depth):
+    def __init__(self, device, alignment, prediction_type):
         try:
             import torch
         except ImportError as error:
@@ -34,7 +34,6 @@ class TorchBatchScorer:
             raise ValueError("PyTorch cannot access MPS in this session")
         self.alignment = alignment
         self.is_depth = prediction_type == "depth"
-        self.max_depth = max_depth
         self.grid_key = None
 
     def tensor(self, array):
@@ -84,9 +83,7 @@ class TorchBatchScorer:
             else:
                 predicted = torch.bmm(pred, linear)
             predicted.add_(self.tensor(offset).unsqueeze(1))
-            valid = self.tensor(valid) & torch.isfinite(predicted).all(dim=-1) & (predicted[..., 2] > 0)
-            if self.max_depth is not None:
-                valid &= predicted[..., 2] <= self.max_depth
+            valid = self.tensor(valid) & torch.isfinite(predicted).all(dim=-1)
             limit_sq = torch.minimum(
                 torch.linalg.vector_norm(reference, dim=-1),
                 torch.linalg.vector_norm(predicted, dim=-1),

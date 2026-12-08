@@ -57,8 +57,9 @@ class DMPE:
         allow_missing=True. Sparse inputs allow missing pixels by default.
 
     Metrics:
-        Both depths must be in (0, 100] m in the GT camera after alignment
-        by default. RMSE and Delta-1 use these matched pairs. A pair passes
+        Both depths must be in (0, 100] m in their respective cameras by
+        default. The Sim3 scale converts predicted depth to metres. RMSE
+        and Delta-1 use these matched pairs after 3D alignment. A pair passes
         Delta-1 if its 3D error is below 25% of the shorter distance to the
         GT camera. Both metrics return None if no pair qualifies. Coverage
         is the percentage of in-range GT pixels with a qualifying match.
@@ -78,14 +79,14 @@ class DMPE:
         pred_intrinsics=None,                 # K on the prediction grid; required for prediction="depth".
         prediction="depth",                   # Input format: "depth", "pointmap", or "sparse".
         frame_ids=None,                       # N unique frame labels; defaults to 0, ..., N-1.
-        max_gt_depth=DEFAULT_MAX_GT_DEPTH_M,  # Upper axial depth limit for both points, in metres; None disables it.
+        max_gt_depth=DEFAULT_MAX_GT_DEPTH_M,  # Upper axial depth in each camera, in metres; None disables it.
         target_res=None,                      # Evaluation grid (width, height) over the GT image or ROI.
         eval_size=None,                       # Alias for target_res; supply at most one.
         pixel_stride=None,                    # Sampling step in GT pixels along each axis.
         resize=None,                          # GT resize (width, height) before crop or padding.
         offset=(0, 0),                        # (dx, dy) in resized pixels; negative for crop, positive for padding.
         roi=None,                             # Evaluation region (left, top, width, height) in GT pixels.
-        allow_missing=False,                  # Allow absent or invalid dense inputs at valid GT pixels.
+        allow_missing=True,                   # Allow absent or invalid dense inputs at valid GT pixels.
         device="numpy",                       # "numpy", or a PyTorch device such as "cpu", "cuda:0", or "mps".
         workers=1,                            # Number of threads loading and preparing frames.
         batch_size=16,                        # Number of frames per PyTorch batch.
@@ -159,9 +160,11 @@ class DMPE:
 
     def _frame_scores(self, camera_alignment):
         """Load matched frames in order and score them on the selected backend."""
+        # Convert the metre cutoff to prediction units once for the sequence.
+        max_pred_depth = None if self.max_gt_depth is None else self.max_gt_depth / camera_alignment[0]
         use_torch = self.device != "numpy"
         if use_torch:
-            scorer = TorchBatchScorer(self.device, camera_alignment, self.prediction, self.max_gt_depth)
+            scorer = TorchBatchScorer(self.device, camera_alignment, self.prediction)
 
         def prepare_frame(frame_index):
             try:
@@ -177,11 +180,11 @@ class DMPE:
                 pred_inverse_k = self._pred_inverse(frame_index) if self._pred_inverse is not None else None
                 gt_pose = self.gt_pose[frame_index]
                 pred_pose = self.pred_pose[frame_index]
+                samples = sample_frame(self, gt_depth, prediction, pred_pose, max_pred_depth)
                 if use_torch:
-                    samples = sample_frame(self, gt_depth, prediction, pred_pose)
                     return TorchFrame(samples, gt_inverse_k, gt_pose, pred_inverse_k, pred_pose)
                 return score_frame(
-                    self, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, camera_alignment,
+                    samples, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, camera_alignment,
                 )
             except (OSError, ValueError) as error:
                 raise ValueError(f"GT frame {self.frame_ids[frame_index]}: {error}") from error
@@ -260,9 +263,8 @@ class DMPE:
         }
 
 
-def score_frame(args, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, alignment):
+def score_frame(samples, gt_inverse_k, pred_inverse_k, gt_pose, pred_pose, alignment):
     """Compare one frame's matched 3D points in the GT camera frame using NumPy."""
-    samples = sample_frame(args, gt_depth, prediction, pred_pose)
     grid = samples.grid
     selected = samples.indices
     if not selected.size:
@@ -273,7 +275,7 @@ def score_frame(args, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pos
         grid.gt_x[selected], grid.gt_y[selected], samples.gt_depth, gt_inverse_k,
     )
     to_gt_camera, camera_offset = prediction_to_gt_camera(gt_pose, pred_pose, alignment)
-    if args.prediction == "depth":
+    if pred_inverse_k is not None:
         # Depth maps first need back-projection into the prediction camera.
         prediction_camera_xyz = backproject(
             grid.pred_x[selected], grid.pred_y[selected], samples.prediction, pred_inverse_k,
@@ -285,13 +287,9 @@ def score_frame(args, gt_depth, prediction, gt_inverse_k, pred_inverse_k, gt_pos
         relative_world_xyz = samples.prediction - pred_pose[:3, 3]
         predicted_xyz = relative_world_xyz @ to_gt_camera.T + camera_offset
 
-    # Reference depths were filtered during sampling. Now filter aligned predictions.
-    predicted_depth = predicted_xyz[:, 2]
-    in_range = np.isfinite(predicted_xyz).all(axis=1) & (predicted_depth > 0)
-    if args.max_gt_depth is not None:
-        in_range &= predicted_depth <= args.max_gt_depth
-    reference_xyz = reference_xyz[in_range]
-    predicted_xyz = predicted_xyz[in_range]
+    finite = np.isfinite(predicted_xyz).all(axis=1)
+    reference_xyz = reference_xyz[finite]
+    predicted_xyz = predicted_xyz[finite]
 
     # The GT camera is the origin. Compare squared distances to avoid square roots.
     reference_range_sq = np.einsum("ij,ij->i", reference_xyz, reference_xyz)
