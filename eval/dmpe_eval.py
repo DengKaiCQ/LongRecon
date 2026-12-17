@@ -34,7 +34,7 @@ else:
     from pose_eval import aligned_paths, as_pose_array, as_sim3
 
 
-DEFAULT_MAX_GT_DEPTH_M = 100.0
+DEFAULT_MAX_GT_DEPTH_M = 200.0
 
 
 class DMPE:
@@ -57,12 +57,13 @@ class DMPE:
         allow_missing=True. Sparse inputs allow missing pixels by default.
 
     Metrics:
-        Both depths must be in (0, 100] m in their respective cameras by
-        default. The Sim3 scale converts predicted depth to metres. RMSE
-        and Delta-1 use these matched pairs after 3D alignment. A pair passes
-        Delta-1 if its 3D error is below 25% of the shorter distance to the
-        GT camera. Both metrics return None if no pair qualifies. Coverage
-        is the percentage of in-range GT pixels with a qualifying match.
+        By default, evaluate GT pixels with finite depth in (0, 200] m.
+        The corresponding prediction must have finite, positive depth in
+        its own camera. RMSE and Delta-1 score these pairs after 3D alignment.
+        A pair passes Delta-1 if its 3D error is below 25% of the shorter
+        distance to the GT camera. Both metrics return None if no pair
+        qualifies. Coverage is the percentage of in-range GT pixels with
+        a qualifying match.
         Set txt_out_path to also write summary and per-frame TXT reports.
     """
 
@@ -79,7 +80,7 @@ class DMPE:
         pred_intrinsics=None,                 # K on the prediction grid; required for prediction="depth".
         prediction="depth",                   # Input format: "depth", "pointmap", or "sparse".
         frame_ids=None,                       # N unique frame labels; defaults to 0, ..., N-1.
-        max_gt_depth=DEFAULT_MAX_GT_DEPTH_M,  # Upper axial depth in each camera, in metres; None disables it.
+        max_gt_depth=DEFAULT_MAX_GT_DEPTH_M,  # GT axial depth limit in metres; None disables the limit.
         target_res=None,                      # Evaluation grid (width, height) over the GT image or ROI.
         eval_size=None,                       # Alias for target_res; supply at most one.
         pixel_stride=None,                    # Sampling step in GT pixels along each axis.
@@ -160,8 +161,6 @@ class DMPE:
 
     def _frame_scores(self, camera_alignment):
         """Load matched frames in order and score them on the selected backend."""
-        # Convert the metre cutoff to prediction units once for the sequence.
-        max_pred_depth = None if self.max_gt_depth is None else self.max_gt_depth / camera_alignment[0]
         use_torch = self.device != "numpy"
         if use_torch:
             scorer = TorchBatchScorer(self.device, camera_alignment, self.prediction)
@@ -180,7 +179,7 @@ class DMPE:
                 pred_inverse_k = self._pred_inverse(frame_index) if self._pred_inverse is not None else None
                 gt_pose = self.gt_pose[frame_index]
                 pred_pose = self.pred_pose[frame_index]
-                samples = sample_frame(self, gt_depth, prediction, pred_pose, max_pred_depth)
+                samples = sample_frame(self, gt_depth, prediction, pred_pose)
                 if use_torch:
                     return TorchFrame(samples, gt_inverse_k, gt_pose, pred_inverse_k, pred_pose)
                 return score_frame(

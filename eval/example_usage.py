@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
@@ -14,12 +15,10 @@ if __package__:
     from .acc_comp_cd_eval import NearestNeighborGeometry
     from .dmpe_eval import DEFAULT_MAX_GT_DEPTH_M, DMPE, SparsePointFrame, backproject, ordered_results, pixel_grid
     from .pose_eval import PoseEval
-    from .runtime_res_test_dmpe import GT_DEPTH_SCALE, PredictionGrid, load_sequence
 else:
     from acc_comp_cd_eval import NearestNeighborGeometry
     from dmpe_eval import DEFAULT_MAX_GT_DEPTH_M, DMPE, SparsePointFrame, backproject, ordered_results, pixel_grid
     from pose_eval import PoseEval
-    from runtime_res_test_dmpe import GT_DEPTH_SCALE, PredictionGrid, load_sequence
 
 
 
@@ -36,6 +35,7 @@ SEED = 42
 WORKERS = 8
 DMPE_DEVICE = "auto"  # Prefer CUDA and fall back to CPU. Set "cpu", "cuda", "mps", or "numpy" explicitly to override.
 DMPE_BATCH_SIZE = 16  # Maximum frames per batch on a PyTorch backend.
+GT_DEPTH_SCALE = 200.0  # LongRecon stores EXR depth normalized by this scale; multiply to get metres.
 
 TRANSLATION_STD_M = 0.02  # Per relative step and axis, before scale reduction.
 ROTATION_STD_DEG = 0.1  # Per relative step and rotation-vector axis.
@@ -52,6 +52,43 @@ SUMMARY_PATH = Path(__file__).resolve().parents[1] / "benchmark_results/eval_exa
 
 
 ## Data preparation and simulated predictions
+
+
+def load_sequence(sequence, frame_limit):
+    """Return depth paths, camera-to-world poses and intrinsics for a LongRecon sequence."""
+    depth_paths = {}
+    for folder in (sequence / "depth_exr_unzipped", sequence / "depth_exr"):
+        for path in folder.glob("depth_*.exr"):
+            match = re.fullmatch(r"depth_(\d+)\.exr", path.name)
+            if match:
+                frame_id = int(match[1])
+                if frame_id in depth_paths:
+                    raise ValueError(f"Duplicate EXR frame {frame_id} in {folder}")
+                depth_paths[frame_id] = path
+        if depth_paths:
+            break
+
+    frame_ids = sorted(depth_paths)
+    if len(frame_ids) < 3:
+        raise ValueError(f"Expected at least three extracted depth_*.exr files in {sequence}/depth_exr_unzipped or depth_exr")
+    if frame_limit is not None and frame_limit < len(frame_ids):
+        indices = np.linspace(0, len(frame_ids) - 1, frame_limit, dtype=int)
+        frame_ids = [frame_ids[i] for i in indices]
+
+    def load_metadata(folder, shape):
+        folder = sequence / "pose" / folder
+        return np.stack([np.loadtxt(folder / f"{i:06d}.txt").reshape(shape) for i in frame_ids])
+
+    return [depth_paths[i] for i in frame_ids], load_metadata("T_wc", (4, 4)), load_metadata("K", (3, 3))
+
+
+def prediction_intrinsics(source_shape, size, gt_k):
+    """Return GT intrinsics resized to the prediction image's (width, height) grid."""
+    source_h, source_w = source_shape
+    width, height = size
+    sx, sy = width / source_w, height / source_h
+    image_transform = np.array([[sx, 0, (sx - 1) / 2], [0, sy, (sy - 1) / 2], [0, 0, 1]])
+    return image_transform @ gt_k
 
 
 def read_depth(path):
@@ -134,7 +171,7 @@ def evaluate(depth_dir):
     frame_ids = [int(path.stem.rsplit("_", 1)[1]) for path in paths]
     source_shape = read_depth(paths[0]).shape
     grid = pixel_grid(source_shape, (height, width), None, RESOLUTION, (0, 0), None, None)
-    pred_k = PredictionGrid("vggt", RESOLUTION, RESOLUTION).intrinsics(source_shape, native_k)
+    pred_k = prediction_intrinsics(source_shape, RESOLUTION, native_k)
     inverse_k = np.linalg.inv(pred_k)
 
     rng = np.random.default_rng(SEED)
@@ -335,7 +372,7 @@ if __name__ == "__main__":
         SUMMARY_PATH.write_text(report + "\n", encoding="utf-8")
 
 '''
-## Example Output (NumPy backend)
+## Example Output (NumPy backend, original GT-camera depth cutoff)
 
 Preparing 1763 frames at 518x294
 Prepared 300/1763 frames
@@ -382,7 +419,7 @@ Scoring fused clouds with 451,328 points each
     "rotation_step_std_deg_per_axis": 0.1,
     "depth_log_scale_std_per_frame": 0.02,
     "depth_gaussian_sigma_px": 0.8,
-    "max_gt_depth_m": 100.0
+    "max_gt_depth_m": 200.0
   },
   "sim3_prediction_to_gt": {
     "scale": 10.137196370406732,
