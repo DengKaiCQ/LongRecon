@@ -1,6 +1,6 @@
 <h1 align="center">Are We Ready for Long-Sequence 3D Reconstruction? The LongRecon Benchmark Suite</h1>
 
-<h4 align="center"><a href="https://dengkaicq.github.io/LongRecon-Benchmark-ProjectPage/" target="_blank">Project Page</a> | <a href="https://huggingface.co/datasets/DengKaiCQ/LongRecon" target="_blank">Huggingface</a></h4>
+<h4 align="center"><a href="https://dengkaicq.github.io/LongRecon-ProjectPage/" target="_blank">Project Page</a> | <a href="https://huggingface.co/datasets/DengKaiCQ/LongRecon" target="_blank">Huggingface</a></h4>
 
 A large-scale benchmark for continuous, long-sequence 3D reconstruction. Each sequence uses Unreal Engine to render synchronized RGB and depth along a camera trajectory, and get the ground-truth camera intrinsics and poses directly from the engine.
 
